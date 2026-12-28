@@ -59,11 +59,17 @@ jobs:
         run: |
           set -euo pipefail
           echo "=== PKGNAME / CLSNAME usage in hev-jni.c ==="
-          grep -nE "PKGNAME|CLSNAME|JNI_FUNC|Java_" \
-            jni/hev-socks5-tunnel/src/hev-jni.c | head -n40 || true
+          grep -nE "PKGNAME|CLSNAME|JNI_OnLoad|RegisterNatives|FindClass|native_methods" \
+            jni/hev-socks5-tunnel/src/hev-jni.c | head -n60 || true
           echo
           echo "=== hev-socks5-tunnel/Android.mk ==="
           cat jni/hev-socks5-tunnel/Android.mk
+          echo
+          echo "=== jni/Android.mk (wrapper) ==="
+          cat jni/Android.mk
+          echo
+          echo "=== jni/Application.mk ==="
+          cat jni/Application.mk
 
       - name: Build libhev-socks5-tunnel.so
         env:
@@ -73,12 +79,12 @@ jobs:
           mkdir -p jni app/src/main/jniLibs
           rm -rf jni/obj app/src/main/jniLibs/arm64-v8a
 
-          # PENTING: PKGNAME harus C identifier (underscore), BUKAN slash.
-          # Menghasilkan simbol JNI:
-          #   Java_com_khotib_socksvpn_TProxyNative_TProxyStartService
-          # (versi slash "com/khotib/socksvpn" menghasilkan simbol invalid →
-          #  compile error atau UnsatisfiedLinkError saat runtime)
-          PKG="com_khotib_socksvpn"
+          # PENTING:
+          # - PKGNAME HARUS pakai SLASH (com/khotib/socksvpn), BUKAN underscore.
+          #   hev-jni.c menggabungkan: FindClass(STR(PKGNAME) "/" STR(CLSNAME))
+          # - Engine memakai JNI_OnLoad + RegisterNatives, jadi TIDAK ada
+          #   simbol Java_com_... yang diekspor.
+          PKG="com/khotib/socksvpn"
           CLS="TProxyNative"
 
           "$NDK_DIR/ndk-build" -C jni \
@@ -97,13 +103,15 @@ jobs:
             exit 1
           fi
           ls -lh "$SO"
+          echo "--- File .so yang dihasilkan ---"
+          find app/src/main/jniLibs -type f -name '*.so' -exec ls -lh {} \;
 
-      - name: Verify JNI symbols match Java package/class
+      - name: Verify JNI_OnLoad + RegisterNatives contract
         run: |
           set -euo pipefail
           SO="app/src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so"
 
-          # Cari nm dari NDK dulu, lalu fallback ke nm sistem
+          # Cari llvm-nm dari NDK dulu
           NM=""
           for c in "${{ steps.ndk.outputs.ndk_dir }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" \
                    llvm-nm nm; do
@@ -112,29 +120,35 @@ jobs:
           done
           echo "Using nm: $NM"
 
-          # Simpan output ke variabel untuk hindari SIGPIPE di pipefail
           SYMS="$("$NM" -D "$SO" 2>/dev/null || true)"
-          echo "=== All Java_* symbols in .so ==="
-          printf '%s\n' "$SYMS" | grep -E 'Java_' || echo "(none)"
+          echo "=== Dynamic symbols (JNI_*) ==="
+          printf '%s\n' "$SYMS" | grep -E 'JNI_' || echo "(none)"
 
-          echo
-          echo "=== Required JNI symbols check ==="
-          fail=0
-          for fn in TProxyStartService TProxyStopService TProxyIsRunning; do
-            expected="Java_com_khotib_socksvpn_TProxyNative_${fn}"
-            if printf '%s\n' "$SYMS" | grep -q "$expected"; then
-              echo "OK   : $expected"
-            else
-              echo "MISS : $expected"
-              fail=1
-            fi
-          done
-
-          if [ "$fail" -ne 0 ]; then
-            echo "::error::JNI symbol mismatch. Cek PKGNAME/CLSNAME dan hev-jni.c."
-            echo "--- Current hev-jni.c PKGNAME definition ---"
-            grep -nE "PKGNAME|CLSNAME" jni/hev-socks5-tunnel/src/hev-jni.c || true
+          # Engine ini WAJIB punya JNI_OnLoad (bukan Java_*)
+          if printf '%s\n' "$SYMS" | grep -q 'JNI_OnLoad'; then
+            echo "OK   : JNI_OnLoad ditemukan"
+          else
+            echo "FAIL : JNI_OnLoad tidak ada — .so mungkin di-strip"
+            echo "       Coba tambahkan APP_STRIP_MODE := none di Application.mk untuk debug."
+            echo "--- Semua dynamic symbols (head 50) ---"
+            printf '%s\n' "$SYMS" | head -n50 || true
             exit 1
+          fi
+
+          # Cek bahwa PKGNAME/CLSNAME benar-benar ter-compile ke string
+          echo "=== Cek string kelas di dalam .so ==="
+          if command -v strings >/dev/null 2>&1; then
+            if strings "$SO" | grep -q 'com/khotib/socksvpn/TProxyNative'; then
+              echo "OK   : string 'com/khotib/socksvpn/TProxyNative' ada di .so"
+            else
+              echo "FAIL : string kelas tidak ditemukan."
+              echo "       Kemungkinan PKGNAME salah (pakai underscore?) atau tidak terdefinisi."
+              echo "--- Kandidat string yang relevan ---"
+              strings "$SO" | grep -E 'TProxyNative|khotib|htproxy|TProxyStartService' || true
+              exit 1
+            fi
+          else
+            echo "WARN : 'strings' tidak tersedia, skip pengecekan nama kelas."
           fi
 
       - name: Build APK (debug)
@@ -146,6 +160,8 @@ jobs:
           APK="app/build/outputs/apk/debug/app-debug.apk"
           if [ ! -f "$APK" ]; then
             echo "::error::APK tidak ditemukan: $APK"
+            echo "--- Isi app/build/outputs/apk ---"
+            find app/build/outputs/apk -type f 2>/dev/null || true
             exit 1
           fi
           echo "=== .so entries inside APK ==="
@@ -153,10 +169,12 @@ jobs:
 
           if ! unzip -l "$APK" | grep -q 'lib/arm64-v8a/libhev-socks5-tunnel.so'; then
             echo "::error::lib/arm64-v8a/libhev-socks5-tunnel.so TIDAK ada di APK."
-            echo "Cek konfigurasi jniLibs di app/build.gradle."
+            echo "Cek: app/build.gradle harus punya abiFilters 'arm64-v8a' dan"
+            echo "     jniLibs.srcDirs mengarah ke app/src/main/jniLibs."
             exit 1
           fi
           echo "APK OK: native lib terbundel."
+          echo "APK size: $(ls -lh "$APK" | awk '{print $5}')"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
@@ -164,3 +182,4 @@ jobs:
           name: SocksVPN-arm64-debug
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+          retention-days: 30
