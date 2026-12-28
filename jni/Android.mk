@@ -1,2 +1,1 @@
-LOCAL_PATH := $(call my-dir)
-include $(LOCAL_PATH)/hev-socks5-tunnel/Android.mk
+include $(call my-dir)/hev-socks5-tunnel/Android.mk

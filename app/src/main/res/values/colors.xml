@@ -1,14 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bg_dark">#0B1220</color>
-    <color name="bg_dark_end">#111C30</color>
-    <color name="surface">#151F32</color>
-    <color name="stroke">#24344D</color>
-    <color name="text_primary">#F8FAFC</color>
-    <color name="text_secondary">#94A3B8</color>
-    <color name="text_muted">#64748B</color>
-    <color name="accent_cyan">#38BDF8</color>
-    <color name="accent_emerald">#34D399</color>
-    <color name="accent_amber">#FBBF24</color>
-    <color name="accent_red">#F87171</color>
+    <color name="ic_launcher_bg">#0B1220</color>
 </resources>

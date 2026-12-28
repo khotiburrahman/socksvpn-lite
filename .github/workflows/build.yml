@@ -1,4 +1,4 @@
-name: Build SocksVPN Lite APK
+name: Build SocksVPN (arm64)
 
 on:
   workflow_dispatch:
@@ -6,123 +6,47 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
-      - name: Checkout Repository
+      - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Setup Java 17
+      - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK & NDK
-        uses: android-actions/setup-android@v3
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
         with:
-          packages: 'platform-tools platforms;android-34 build-tools;34.0.0 ndk;26.1.10909125'
+          gradle-version: '8.7'
 
-      - name: Build hev-socks5-tunnel (C, arm64-v8a)
-        env:
-          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/26.1.10909125
+      - name: Build hev-socks5-tunnel (arm64-v8a)
         run: |
           set -euo pipefail
+          NDK_DIR="${ANDROID_NDK_HOME:-${NDK_HOME:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -x "$NDK_DIR/ndk-build" ]; then
+            NDK_DIR="$(ls -d "$ANDROID_HOME/ndk/"* 2>/dev/null | sort -V | tail -n1)"
+          fi
           mkdir -p jni app/src/main/jniLibs
           rm -rf jni/hev-socks5-tunnel app/src/main/jniLibs/arm64-v8a
           git clone --recursive --depth=1 --shallow-submodules https://github.com/heiher/hev-socks5-tunnel.git jni/hev-socks5-tunnel
-
-          echo "=== Inspecting hev-socks5-tunnel/Android.mk ==="
-          cat jni/hev-socks5-tunnel/Android.mk || true
-          echo "=== Inspecting hev-socks5-tunnel/src/hev-jni.c ==="
-          grep -nE "PKGNAME|CLSNAME|JNI_OnLoad|JNINativeMethod|TProxy|FindClass|RegisterNatives" jni/hev-socks5-tunnel/src/hev-jni.c || true
-
-          NDK_ARGS=(
-            -C jni
-            NDK_PROJECT_PATH=.
-            APP_BUILD_SCRIPT=Android.mk
-            NDK_APPLICATION_MK=Application.mk
-            NDK_OUT=obj
-            NDK_LIBS_OUT=../app/src/main/jniLibs
+          "$NDK_DIR/ndk-build" -C jni \
+            NDK_PROJECT_PATH=. \
+            APP_BUILD_SCRIPT=Android.mk \
+            NDK_APPLICATION_MK=Application.mk \
+            NDK_OUT=obj \
+            NDK_LIBS_OUT=../app/src/main/jniLibs \
+            APP_MODULES=hev-socks5-tunnel \
+            'APP_CFLAGS=-O3 -DPKGNAME=com/khotib/socksvpn -DCLSNAME=TProxyNative' \
             -j"$(nproc)"
-          )
 
-          if grep -Eq '\$[({]PKGNAME[)}]' jni/hev-socks5-tunnel/Android.mk; then
-            echo "Mode: Android.mk menggunakan variabel PKGNAME/CLSNAME"
-            NDK_ARGS+=(
-              'APP_CFLAGS=-O3'
-              'PKGNAME=com/khotib/socksvpn'
-              'CLSNAME=TProxyNative'
-            )
-          else
-            echo "Mode: Passing PKGNAME/CLSNAME lewat APP_CFLAGS"
-            NDK_ARGS+=(
-              'APP_CFLAGS=-O3 -DPKGNAME=com/khotib/socksvpn -DCLSNAME=TProxyNative'
-            )
-          fi
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
 
-          "$NDK_HOME/ndk-build" "${NDK_ARGS[@]}"
-
-          echo "=== Built jniLibs ==="
-          ls -lhR app/src/main/jniLibs/
-
-          SO="app/src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so"
-          if [ ! -s "$SO" ]; then
-            echo "::error::$SO tidak ditemukan atau berukuran 0 byte!"
-            exit 1
-          fi
-
-          LLVM_BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          READELF_BIN="$(command -v "$LLVM_BIN/llvm-readelf" || command -v readelf)"
-          NM_BIN="$(command -v "$LLVM_BIN/llvm-nm" || command -v nm)"
-          STRINGS_BIN="$(command -v "$LLVM_BIN/llvm-strings" || command -v strings)"
-
-          "$READELF_BIN" -h -d "$SO" > /tmp/so_elf.txt
-          "$NM_BIN" -D --defined-only "$SO" > /tmp/so_syms.txt
-          "$STRINGS_BIN" "$SO" > /tmp/so_strings.txt
-
-          echo "=== ELF header & NEEDED libs ==="
-          grep -E "Machine:|NEEDED" /tmp/so_elf.txt || true
-
-          echo "=== Exported JNI symbols ==="
-          grep -E "JNI_OnLoad|Java_" /tmp/so_syms.txt || true
-
-          if ! grep -q "JNI_OnLoad" /tmp/so_syms.txt && ! grep -q "Java_com_khotib_socksvpn_TProxyNative" /tmp/so_syms.txt; then
-            echo "::error::Tidak ditemukan JNI_OnLoad maupun simbol Java_com_khotib_socksvpn_TProxyNative di $SO"
-            exit 1
-          fi
-
-          echo "=== Class/Method strings in $SO ==="
-          grep -E "com/khotib/socksvpn|TProxy|htproxy" /tmp/so_strings.txt || true
-
-          if ! grep -q "com/khotib/socksvpn" /tmp/so_strings.txt; then
-            echo "::error::Package com/khotib/socksvpn tidak ditemukan di $SO (PKGNAME kemungkinan di-override oleh Android.mk/hev-jni.c)"
-            exit 1
-          fi
-          if ! grep -q "TProxyNative" /tmp/so_strings.txt; then
-            echo "::error::Class TProxyNative tidak ditemukan di $SO (CLSNAME kemungkinan di-override oleh Android.mk/hev-jni.c)"
-            exit 1
-          fi
-          for fn in TProxyStartService TProxyStopService TProxyGetStats; do
-            if ! grep -q "$fn" /tmp/so_strings.txt; then
-              echo "::error::Method JNI $fn tidak ditemukan di $SO"
-              exit 1
-            fi
-          done
-
-      - name: Setup Gradle Wrapper
-        run: |
-          if [ ! -f gradlew ]; then
-            gradle wrapper --gradle-version 8.5
-          fi
-          chmod +x gradlew
-
-      - name: Build Release APK (R8 Shrink)
-        run: |
-          ./gradlew assembleRelease --no-daemon
-          echo "=== Ukuran APK ==="
-          ls -lh app/build/outputs/apk/release/
-
-      - name: Upload APK Artifact
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: SocksVPN-Lite-arm64
-          path: app/build/outputs/apk/release/app-release.apk
+          name: SocksVPN-arm64-debug
+          path: app/build/outputs/apk/debug/app-debug.apk

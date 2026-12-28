@@ -1,0 +1,8 @@
+jni/hev-socks5-tunnel/
+jni/obj/
+app/src/main/jniLibs/
+build/
+app/build/
+.gradle/
+local.properties
+*.apk

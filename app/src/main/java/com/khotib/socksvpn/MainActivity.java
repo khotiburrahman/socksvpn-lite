@@ -1,320 +1,340 @@
 package com.khotib.socksvpn;
 
 import android.app.Activity;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
-import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.net.ConnectivityManager;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.RouteInfo;
 import android.net.VpnService;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
-import android.text.Editable;
-import android.text.TextWatcher;
+import android.os.SystemClock;
 import android.view.View;
+import android.widget.Button;
 import android.widget.EditText;
 import android.widget.Switch;
 import android.widget.TextView;
 
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-public class MainActivity extends Activity implements SocksVpnService.StateListener {
-
-    private static final int REQ_VPN = 1001;
-    private static final int REQ_NOTIF = 1002;
-
-    private View statusDot;
-    private TextView tvStatus;
-    private View btnPower;
-    private TextView tvPowerLabel;
-    private Switch swAutoGw;
-    private TextView tvGateway;
-    private EditText etIp;
-    private EditText etPort;
-    private View btnPing;
-    private TextView tvPingResult;
+public class MainActivity extends Activity {
+    private static final int REQ_VPN = 100;
+    private static final String PREFS = "socksvpn_prefs";
+    private static final String KEY_AUTO = "auto_gateway";
+    private static final String KEY_IP = "ip";
+    private static final String KEY_PORT = "port";
 
     private SharedPreferences prefs;
-    private final ExecutorService pingExecutor = Executors.newSingleThreadExecutor();
+    private View statusDot;
+    private TextView statusText;
+    private View powerBtn;
+    private TextView powerLabel;
+    private Switch autoSwitch;
+    private TextView gatewayText;
+    private EditText ipInput;
+    private EditText portInput;
+    private Button pingBtn;
 
-    private boolean pendingStart = false;
-    private boolean updatingIpText = false;
-    private String manualIp = "192.168.1.1";
+    private final ExecutorService pingExec = Executors.newSingleThreadExecutor();
+    private String pendingIp;
+    private int pendingPort;
+
+    private final BroadcastReceiver statusReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            int state = intent.getIntExtra(SocksVpnService.EXTRA_STATE, SocksVpnService.STATE_IDLE);
+            String msg = intent.getStringExtra(SocksVpnService.EXTRA_MSG);
+            applyState(state, msg != null ? msg : "");
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
-        if (Build.VERSION.SDK_INT >= 33) {
-            if (checkSelfPermission("android.permission.POST_NOTIFICATIONS")
-                    != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, REQ_NOTIF);
-            }
+        prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        statusDot = findViewById(R.id.status_dot);
+        statusText = findViewById(R.id.status_text);
+        powerBtn = findViewById(R.id.power_btn);
+        powerLabel = findViewById(R.id.power_label);
+        autoSwitch = findViewById(R.id.auto_gateway_switch);
+        gatewayText = findViewById(R.id.gateway_text);
+        ipInput = findViewById(R.id.ip_input);
+        portInput = findViewById(R.id.port_input);
+        pingBtn = findViewById(R.id.ping_btn);
+
+        boolean auto = prefs.getBoolean(KEY_AUTO, true);
+        ipInput.setText(prefs.getString(KEY_IP, "192.168.1.1"));
+        portInput.setText(prefs.getString(KEY_PORT, "1080"));
+        autoSwitch.setChecked(auto);
+        updateAutoUi(auto);
+
+        autoSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            prefs.edit().putBoolean(KEY_AUTO, isChecked).apply();
+            updateAutoUi(isChecked);
+        });
+
+        powerBtn.setOnClickListener(v -> onPowerClick());
+        pingBtn.setOnClickListener(v -> onPingClick());
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (autoSwitch.isChecked()) {
+            refreshGateway();
         }
-
-        prefs = getSharedPreferences("vpn_prefs", MODE_PRIVATE);
-
-        statusDot = findViewById(R.id.statusDot);
-        tvStatus = findViewById(R.id.tvStatus);
-        btnPower = findViewById(R.id.btnPower);
-        tvPowerLabel = findViewById(R.id.tvPowerLabel);
-        swAutoGw = findViewById(R.id.swAutoGw);
-        tvGateway = findViewById(R.id.tvGateway);
-        etIp = findViewById(R.id.etIp);
-        etPort = findViewById(R.id.etPort);
-        btnPing = findViewById(R.id.btnPing);
-        tvPingResult = findViewById(R.id.tvPingResult);
-
-        boolean autoGw = prefs.getBoolean("auto_gw", true);
-        manualIp = prefs.getString("manual_ip", "192.168.1.1");
-        String port = prefs.getString("port", "1080");
-
-        swAutoGw.setChecked(autoGw);
-        etPort.setText(port);
-        refreshGatewayAndIpField();
-
-        swAutoGw.setOnCheckedChangeListener((buttonView, isChecked) -> {
-            prefs.edit().putBoolean("auto_gw", isChecked).apply();
-            refreshGatewayAndIpField();
-        });
-
-        etIp.addTextChangedListener(new TextWatcher() {
-            @Override
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
-            }
-
-            @Override
-            public void onTextChanged(CharSequence s, int start, int before, int count) {
-            }
-
-            @Override
-            public void afterTextChanged(Editable s) {
-                if (!updatingIpText && !swAutoGw.isChecked()) {
-                    manualIp = s.toString().trim();
-                    prefs.edit().putString("manual_ip", manualIp).apply();
-                }
-            }
-        });
-
-        etPort.addTextChangedListener(new TextWatcher() {
-            @Override
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
-            }
-
-            @Override
-            public void onTextChanged(CharSequence s, int start, int before, int count) {
-            }
-
-            @Override
-            public void afterTextChanged(Editable s) {
-                String clean = s.toString().trim();
-                prefs.edit().putString("port", clean.isEmpty() ? "1080" : clean).apply();
-            }
-        });
-
-        btnPower.setOnClickListener(v -> {
-            animateTap(btnPower);
-            onTogglePower();
-        });
-
-        btnPing.setOnClickListener(v -> {
-            animateTap(btnPing);
-            onPingClick();
-        });
+        IntentFilter filter = new IntentFilter(SocksVpnService.ACTION_STATUS);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(statusReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(statusReceiver, filter);
+        }
+        applyState(SocksVpnService.currentState, SocksVpnService.currentMessage);
     }
 
     @Override
-    protected void onStart() {
-        super.onStart();
-        SocksVpnService.addListener(this);
-        refreshGatewayAndIpField();
-        renderState(
-                SocksVpnService.getCurrentState(),
-                SocksVpnService.getActiveTarget(),
-                SocksVpnService.getStatusMessage()
-        );
-    }
-
-    @Override
-    protected void onStop() {
-        SocksVpnService.removeListener(this);
-        super.onStop();
+    protected void onPause() {
+        unregisterReceiver(statusReceiver);
+        super.onPause();
     }
 
     @Override
     protected void onDestroy() {
-        pingExecutor.shutdownNow();
+        pingExec.shutdownNow();
         super.onDestroy();
     }
 
-    @Override
-    public void onStateChanged(int state, String target, String message) {
-        if (!isFinishing() && !isDestroyed()) {
-            renderState(state, target, message);
+    private void onPowerClick() {
+        int st = SocksVpnService.currentState;
+        if (st == SocksVpnService.STATE_CONNECTED || st == SocksVpnService.STATE_CONNECTING) {
+            startService(new Intent(this, SocksVpnService.class)
+                    .setAction(SocksVpnService.ACTION_STOP));
+            return;
         }
-    }
-
-    private void onTogglePower() {
-        saveCurrentInputs();
-        refreshGatewayAndIpField();
-
-        if (SocksVpnService.isRunning()) {
-            Intent stopIntent = new Intent(this, SocksVpnService.class);
-            stopIntent.setAction(SocksVpnService.ACTION_STOP);
-            startService(stopIntent);
+        String ip = readIp();
+        int port = readPort();
+        if (ip == null || port < 1) {
+            applyState(SocksVpnService.STATE_ERROR, "Alamat IP atau port SOCKS5 tidak valid");
+            return;
+        }
+        saveEndpoint(ip, port);
+        pendingIp = ip;
+        pendingPort = port;
+        Intent prep = VpnService.prepare(this);
+        if (prep != null) {
+            startActivityForResult(prep, REQ_VPN);
         } else {
-            Intent prepare = VpnService.prepare(this);
-            if (prepare != null) {
-                pendingStart = true;
-                startActivityForResult(prepare, REQ_VPN);
-            } else {
-                startVpnService();
-            }
+            startVpn(ip, port);
         }
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQ_VPN) {
-            if (resultCode == RESULT_OK && pendingStart) {
-                startVpnService();
-            }
-            pendingStart = false;
+        if (requestCode == REQ_VPN && resultCode == RESULT_OK && pendingIp != null) {
+            startVpn(pendingIp, pendingPort);
+        } else if (requestCode == REQ_VPN) {
+            applyState(SocksVpnService.STATE_ERROR, "Izin VPN dibatalkan");
         }
     }
 
-    private void startVpnService() {
-        String cleanPort = getCleanPort();
-        Intent startIntent = new Intent(this, SocksVpnService.class);
-        startIntent.setAction(SocksVpnService.ACTION_START);
-        startIntent.putExtra(SocksVpnService.EXTRA_AUTO_GW, swAutoGw.isChecked());
-        startIntent.putExtra(SocksVpnService.EXTRA_IP, manualIp);
-        startIntent.putExtra(SocksVpnService.EXTRA_PORT, cleanPort);
-        startForegroundService(startIntent);
+    private void startVpn(String ip, int port) {
+        Intent i = new Intent(this, SocksVpnService.class)
+                .setAction(SocksVpnService.ACTION_START)
+                .putExtra(SocksVpnService.EXTRA_IP, ip)
+                .putExtra(SocksVpnService.EXTRA_PORT, port);
+        if (Build.VERSION.SDK_INT >= 26) {
+            startForegroundService(i);
+        } else {
+            startService(i);
+        }
     }
 
     private void onPingClick() {
-        saveCurrentInputs();
-        String gw = NetworkHelper.getWifiGateway(this);
-        refreshGatewayAndIpField(gw);
-
-        boolean autoGw = swAutoGw.isChecked();
-        String targetIp = autoGw ? gw : manualIp;
-        String cleanPort = getCleanPort();
-
-        if (targetIp == null || targetIp.isEmpty()) {
-            tvPingResult.setTextColor(getColor(R.color.accent_amber));
-            tvPingResult.setText(autoGw ? "Wi-Fi tidak terhubung" : "IP kosong");
+        String ip = readIp();
+        int port = readPort();
+        if (ip == null || port < 1) {
+            setStatus(Color.parseColor("#F87171"), Color.parseColor("#EF4444"),
+                    "Alamat IP atau port SOCKS5 tidak valid");
             return;
         }
-
-        final int portInt;
-        try {
-            portInt = Integer.parseInt(cleanPort);
-            if (portInt < 1 || portInt > 65535) throw new NumberFormatException();
-        } catch (NumberFormatException e) {
-            tvPingResult.setTextColor(getColor(R.color.accent_amber));
-            tvPingResult.setText("Port tidak valid");
-            return;
-        }
-
-        btnPing.setEnabled(false);
-        btnPing.setAlpha(0.6f);
-        tvPingResult.setTextColor(getColor(R.color.text_secondary));
-        tvPingResult.setText("Menguji " + targetIp + ":" + portInt + "...");
-
-        final String host = targetIp;
-        pingExecutor.execute(() -> {
-            String res = NetworkHelper.testSocks5(host, portInt);
+        saveEndpoint(ip, port);
+        pingBtn.setEnabled(false);
+        pingBtn.setText("Menguji...");
+        pingExec.execute(() -> {
+            long start = SystemClock.elapsedRealtime();
+            int d = Color.parseColor("#EF4444");
+            int c = Color.parseColor("#F87171");
+            String m = "Gagal terhubung ke " + ip + ":" + port;
+            try (Socket s = new Socket()) {
+                s.connect(new InetSocketAddress(ip, port), 3000);
+                s.setSoTimeout(3000);
+                OutputStream out = s.getOutputStream();
+                out.write(new byte[]{0x05, 0x01, 0x00});
+                out.flush();
+                InputStream in = s.getInputStream();
+                byte[] resp = new byte[2];
+                int n = in.read(resp);
+                long ms = SystemClock.elapsedRealtime() - start;
+                if (n >= 2 && resp[0] == 0x05) {
+                    d = Color.parseColor("#22C55E");
+                    c = Color.parseColor("#4ADE80");
+                    m = "SOCKS5 aktif • " + ms + " ms (" + ip + ":" + port + ")";
+                } else {
+                    d = Color.parseColor("#F59E0B");
+                    c = Color.parseColor("#FBBF24");
+                    m = "Port terbuka (" + ms + " ms), bukan SOCKS5";
+                }
+            } catch (Exception ignored) {
+            }
+            final int dotColor = d;
+            final int textColor = c;
+            final String msg = m;
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
-                btnPing.setEnabled(true);
-                btnPing.setAlpha(1f);
-                if (res.startsWith("SOCKS5 OK")) {
-                    tvPingResult.setTextColor(getColor(R.color.accent_emerald));
-                } else if (res.startsWith("Gagal")) {
-                    tvPingResult.setTextColor(getColor(R.color.accent_red));
-                } else {
-                    tvPingResult.setTextColor(getColor(R.color.accent_amber));
-                }
-                tvPingResult.setText(res);
+                pingBtn.setEnabled(true);
+                pingBtn.setText("Uji Ping");
+                setStatus(textColor, dotColor, msg);
             });
         });
     }
 
-    private void saveCurrentInputs() {
-        String cleanPort = getCleanPort();
-        if (!swAutoGw.isChecked()) {
-            manualIp = etIp.getText().toString().trim();
+    private void updateAutoUi(boolean auto) {
+        ipInput.setEnabled(!auto);
+        ipInput.setAlpha(auto ? 0.65f : 1.0f);
+        if (auto) {
+            refreshGateway();
         }
-        etPort.setText(cleanPort);
+    }
+
+    private void refreshGateway() {
+        String gw = detectWifiGateway();
+        if (gw != null) {
+            gatewayText.setText("Gateway: " + gw);
+            ipInput.setText(gw);
+        } else {
+            gatewayText.setText("Gateway: tidak terdeteksi");
+        }
+    }
+
+    private String detectWifiGateway() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                Network net = cm.getActiveNetwork();
+                if (net != null) {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                    LinkProperties lp = cm.getLinkProperties(net);
+                    if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && lp != null) {
+                        for (RouteInfo r : lp.getRoutes()) {
+                            if (r.isDefaultRoute() && r.getGateway() instanceof Inet4Address) {
+                                return r.getGateway().getHostAddress();
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            if (wm != null && wm.getDhcpInfo() != null && wm.getDhcpInfo().gateway != 0) {
+                int g = wm.getDhcpInfo().gateway;
+                byte[] addr = {
+                        (byte) (g & 0xff),
+                        (byte) ((g >> 8) & 0xff),
+                        (byte) ((g >> 16) & 0xff),
+                        (byte) ((g >> 24) & 0xff)
+                };
+                return InetAddress.getByAddress(addr).getHostAddress();
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private String readIp() {
+        String ip = ipInput.getText().toString().trim();
+        return ip.matches("^[a-zA-Z0-9.:-]+$") ? ip : null;
+    }
+
+    private int readPort() {
+        try {
+            int p = Integer.parseInt(portInput.getText().toString().trim());
+            return (p >= 1 && p <= 65535) ? p : -1;
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    private void saveEndpoint(String ip, int port) {
         prefs.edit()
-                .putBoolean("auto_gw", swAutoGw.isChecked())
-                .putString("manual_ip", manualIp)
-                .putString("port", cleanPort)
+                .putString(KEY_IP, ip)
+                .putString(KEY_PORT, String.valueOf(port))
                 .apply();
     }
 
-    private String getCleanPort() {
-        String raw = etPort.getText().toString().trim();
-        return raw.isEmpty() ? "1080" : raw;
-    }
+    private void applyState(int state, String msg) {
+        int ringColor;
+        int dotColor;
+        int textColor;
+        String label;
 
-    private void refreshGatewayAndIpField() {
-        refreshGatewayAndIpField(NetworkHelper.getWifiGateway(this));
-    }
-
-    private void refreshGatewayAndIpField(String gw) {
-        String displayGw = (gw != null && !gw.isEmpty()) ? gw : "Tidak ada Wi-Fi";
-        tvGateway.setText("Gateway: " + displayGw);
-
-        updatingIpText = true;
-        if (swAutoGw.isChecked()) {
-            etIp.setEnabled(false);
-            etIp.setBackgroundResource(R.drawable.bg_input_disabled);
-            etIp.setTextColor(getColor(R.color.text_secondary));
-            etIp.setText(displayGw);
-        } else {
-            etIp.setEnabled(true);
-            etIp.setBackgroundResource(R.drawable.bg_input);
-            etIp.setTextColor(getColor(R.color.text_primary));
-            etIp.setText(manualIp);
+        switch (state) {
+            case SocksVpnService.STATE_CONNECTED:
+                ringColor = Color.parseColor("#22C55E");
+                dotColor = ringColor;
+                textColor = Color.parseColor("#4ADE80");
+                label = "DISABLE";
+                break;
+            case SocksVpnService.STATE_CONNECTING:
+                ringColor = Color.parseColor("#F59E0B");
+                dotColor = ringColor;
+                textColor = Color.parseColor("#FBBF24");
+                label = "STOP";
+                break;
+            case SocksVpnService.STATE_ERROR:
+                ringColor = Color.parseColor("#38BDF8");
+                dotColor = Color.parseColor("#EF4444");
+                textColor = Color.parseColor("#F87171");
+                label = "ENABLE";
+                break;
+            default:
+                ringColor = Color.parseColor("#38BDF8");
+                dotColor = Color.parseColor("#64748B");
+                textColor = Color.parseColor("#CBD5E1");
+                label = "ENABLE";
+                break;
         }
-        updatingIpText = false;
+
+        powerLabel.setText(label);
+        GradientDrawable ring = (GradientDrawable) powerBtn.getBackground().mutate();
+        int strokePx = Math.round(4 * getResources().getDisplayMetrics().density);
+        ring.setStroke(strokePx, ringColor);
+        setStatus(textColor, dotColor, msg);
     }
 
-    private void renderState(int state, String target, String message) {
-        tvStatus.setText(message);
-        if (state == SocksVpnService.STATE_ON) {
-            btnPower.setBackgroundResource(R.drawable.bg_power_on);
-            tvPowerLabel.setText("DISABLE");
-            statusDot.setBackgroundResource(R.drawable.bg_dot_on);
-            tvStatus.setTextColor(getColor(R.color.accent_emerald));
-            if (tvPingResult.getText().length() == 0 && !target.isEmpty()) {
-                tvPingResult.setTextColor(getColor(R.color.accent_emerald));
-                tvPingResult.setText(target);
-            }
-        } else if (state == SocksVpnService.STATE_CONNECTING) {
-            btnPower.setBackgroundResource(R.drawable.bg_power_on);
-            tvPowerLabel.setText("DISABLE");
-            statusDot.setBackgroundResource(R.drawable.bg_dot_busy);
-            tvStatus.setTextColor(getColor(R.color.accent_amber));
-        } else {
-            btnPower.setBackgroundResource(R.drawable.bg_power_off);
-            tvPowerLabel.setText("ENABLE");
-            statusDot.setBackgroundResource(R.drawable.bg_dot_off);
-            if (message != null && (message.startsWith("Error") || message.startsWith("Gagal"))) {
-                tvStatus.setTextColor(getColor(R.color.accent_red));
-            } else {
-                tvStatus.setTextColor(getColor(R.color.text_secondary));
-            }
-        }
-    }
-
-    private void animateTap(View view) {
-        view.animate().scaleX(0.95f).scaleY(0.95f).setDuration(80)
-                .withEndAction(() -> view.animate().scaleX(1f).scaleY(1f).setDuration(100).start())
-                .start();
+    private void setStatus(int textColor, int dotColor, String msg) {
+        statusText.setTextColor(textColor);
+        statusText.setText(msg);
+        GradientDrawable dot = (GradientDrawable) statusDot.getBackground().mutate();
+        dot.setColor(dotColor);
     }
 }

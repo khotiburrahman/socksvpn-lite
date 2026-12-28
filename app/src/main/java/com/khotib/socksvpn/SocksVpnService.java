@@ -4,438 +4,225 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
-import android.content.ComponentName;
 import android.content.Intent;
-import android.net.ConnectivityManager;
-import android.net.LinkProperties;
-import android.net.Network;
-import android.net.NetworkCapabilities;
-import android.net.NetworkRequest;
+import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
+import android.graphics.drawable.Icon;
 import android.net.VpnService;
-import android.os.Handler;
-import android.os.Looper;
+import android.os.Build;
 import android.os.ParcelFileDescriptor;
-import android.service.quicksettings.TileService;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.util.Set;
-import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicInteger;
 
 public class SocksVpnService extends VpnService {
+    public static final String ACTION_START = "com.khotib.socksvpn.START";
+    public static final String ACTION_STOP = "com.khotib.socksvpn.STOP";
+    public static final String ACTION_STATUS = "com.khotib.socksvpn.STATUS";
 
-    public static final String ACTION_START = "ACTION_START";
-    public static final String ACTION_STOP = "ACTION_STOP";
-    public static final String EXTRA_IP = "EXTRA_IP";
-    public static final String EXTRA_PORT = "EXTRA_PORT";
-    public static final String EXTRA_AUTO_GW = "EXTRA_AUTO_GW";
+    public static final String EXTRA_IP = "ip";
+    public static final String EXTRA_PORT = "port";
+    public static final String EXTRA_STATE = "state";
+    public static final String EXTRA_MSG = "msg";
 
-    public static final int STATE_OFF = 0;
+    public static final int STATE_IDLE = 0;
     public static final int STATE_CONNECTING = 1;
-    public static final int STATE_ON = 2;
+    public static final int STATE_CONNECTED = 2;
+    public static final int STATE_ERROR = 3;
 
-    private static final String CHANNEL_ID = "socks_vpn_channel";
+    private static final String CHANNEL_ID = "socksvpn";
     private static final int NOTIF_ID = 1;
 
-    public interface StateListener {
-        void onStateChanged(int state, String target, String message);
-    }
+    public static volatile int currentState = STATE_IDLE;
+    public static volatile String currentMessage = "Siap dihubungkan";
 
-    private static final Set<StateListener> listeners = new CopyOnWriteArraySet<>();
-    private static final Handler mainHandler = new Handler(Looper.getMainLooper());
-
-    private static volatile int currentState = STATE_OFF;
-    private static volatile String activeTarget = "";
-    private static volatile String statusMessage = "Terputus";
-
-    public static boolean isRunning() {
-        return currentState == STATE_ON || currentState == STATE_CONNECTING;
-    }
-
-    public static int getCurrentState() {
-        return currentState;
-    }
-
-    public static String getActiveTarget() {
-        return activeTarget;
-    }
-
-    public static String getStatusMessage() {
-        return statusMessage;
-    }
-
-    public static void addListener(StateListener listener) {
-        listeners.add(listener);
-    }
-
-    public static void removeListener(StateListener listener) {
-        listeners.remove(listener);
-    }
-
-    private static void publishState(int state, String target, String message) {
-        currentState = state;
-        activeTarget = target;
-        statusMessage = message;
-        mainHandler.post(() -> {
-            for (StateListener l : listeners) {
-                l.onStateChanged(state, target, message);
-            }
-        });
-    }
-
-    private final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private final AtomicInteger startToken = new AtomicInteger(0);
-
-    // Hanya diakses dari thread worker
-    private ParcelFileDescriptor vpnPfd = null;
-    private boolean tunnelActive = false;
-
-    private volatile boolean desiredRunning = false;
-    private volatile boolean autoGateway = true;
-    private volatile int currentPort = 1080;
-
-    private ConnectivityManager cm = null;
-    private boolean callbackRegistered = false;
-
-    private final ConnectivityManager.NetworkCallback wifiCallback =
-            new ConnectivityManager.NetworkCallback() {
-                @Override
-                public void onAvailable(Network network) {
-                    maybeReconnectForNetwork(network);
-                }
-
-                @Override
-                public void onLinkPropertiesChanged(Network network, LinkProperties linkProperties) {
-                    maybeReconnectForNetwork(network);
-                }
-            };
-
-    private void maybeReconnectForNetwork(Network network) {
-        if (!desiredRunning || !autoGateway || currentState != STATE_ON) return;
-        String gw = NetworkHelper.getWifiGateway(this, network);
-        if (gw == null || gw.isEmpty()) return;
-        String newTarget = gw + ":" + currentPort;
-        if (!newTarget.equals(activeTarget)) {
-            int token = startToken.incrementAndGet();
-            publishState(STATE_CONNECTING, newTarget, "Wi-Fi berubah, menyambung ulang...");
-            updateNotification("Menyambung ulang: " + newTarget);
-            final int port = currentPort;
-            worker.execute(() -> startTunnelOnWorker(gw, port, token));
-        }
-    }
+    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private ParcelFileDescriptor tunFd;
+    private boolean started;
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent != null ? intent.getAction() : null;
+        if (ACTION_STOP.equals(action)) {
+            executor.execute(() -> {
+                stopInternal(STATE_IDLE, "Nonaktif");
+                stopSelf();
+            });
+            return START_NOT_STICKY;
+        }
         if (ACTION_START.equals(action)) {
-            startForeground(NOTIF_ID, buildNotification("Menyiapkan koneksi..."));
-
-            autoGateway = intent.getBooleanExtra(EXTRA_AUTO_GW, true);
-            String rawPort = intent.getStringExtra(EXTRA_PORT);
-            currentPort = parsePort(rawPort);
-
-            String ip;
-            if (autoGateway) {
-                ip = NetworkHelper.getWifiGateway(this);
-            } else {
-                ip = intent.getStringExtra(EXTRA_IP);
-                if (ip != null) ip = ip.trim();
-            }
-
-            if (ip == null || ip.isEmpty()) {
-                String err = autoGateway ? "Gateway Wi-Fi tidak ditemukan" : "IP SOCKS5 kosong";
-                stopVpn(false, err);
+            String ip = intent.getStringExtra(EXTRA_IP);
+            int port = intent.getIntExtra(EXTRA_PORT, 1080);
+            if (ip == null || !ip.matches("^[a-zA-Z0-9.:-]+$") || port < 1 || port > 65535) {
+                emit(STATE_ERROR, "Alamat atau port SOCKS5 tidak valid");
+                stopSelf();
                 return START_NOT_STICKY;
             }
-
-            desiredRunning = true;
-            final String targetIp = ip;
-            final int targetPort = currentPort;
-            final String target = targetIp + ":" + targetPort;
-            final int token = startToken.incrementAndGet();
-
-            publishState(STATE_CONNECTING, target, "Menghubungkan ke " + target + "...");
-            updateNotification("Menghubungkan: " + target);
-            requestTileUpdate();
-            registerWifiWatcher();
-
-            worker.execute(() -> startTunnelOnWorker(targetIp, targetPort, token));
-        } else if (ACTION_STOP.equals(action)) {
-            stopVpn(true, "Terputus");
-        } else if (!desiredRunning && !isRunning()) {
-            stopSelf();
+            promoteForeground("Menghubungkan ke " + ip + ":" + port);
+            emit(STATE_CONNECTING, "Menghubungkan ke " + ip + ":" + port + "...");
+            executor.execute(() -> startInternal(ip, port));
         }
         return START_NOT_STICKY;
     }
 
-    private void startTunnelOnWorker(String ip, int port, int token) {
-        if (!desiredRunning || token != startToken.get()) return;
-
-        stopTunnelOnWorker();
-
-        if (!desiredRunning || token != startToken.get()) return;
-
+    private synchronized void startInternal(String ip, int port) {
+        if (started || tunFd != null) {
+            stopInternal(STATE_CONNECTING, "Memulai ulang...");
+        }
         try {
-            TProxyNative.ensureLoaded();
-        } catch (Throwable e) {
-            finishStopOnMain(token, "Error engine: " + safeMsg(e));
-            return;
-        }
+            Builder b = new Builder();
+            b.setSession("SocksVPN");
+            b.setMtu(1500);
+            b.addAddress("198.18.0.1", 30);
+            b.addRoute("0.0.0.0", 0);
+            b.addDnsServer("8.8.8.8");
+            b.addDnsServer("1.1.1.1");
+            try {
+                b.addDisallowedApplication(getPackageName());
+            } catch (PackageManager.NameNotFoundException ignored) {
+            }
 
-        ParcelFileDescriptor pfd;
-        try {
-            Builder builder = new Builder()
-                    .setSession("SocksVPN")
-                    .setMtu(1500)
-                    .addAddress("10.0.0.2", 32)
-                    .addRoute("0.0.0.0", 0)
-                    .addDnsServer("198.18.0.2")
-                    .addDisallowedApplication(getPackageName());
-            pfd = builder.establish();
-        } catch (Exception e) {
-            finishStopOnMain(token, "Error TUN: " + safeMsg(e));
-            return;
-        }
-
-        if (pfd == null) {
-            finishStopOnMain(token, "Gagal membuat interface TUN");
-            return;
-        }
-        vpnPfd = pfd;
-
-        if (!desiredRunning || token != startToken.get()) {
-            stopTunnelOnWorker();
-            return;
-        }
-
-        File configFile;
-        try {
-            configFile = writeConfig(ip, port);
-        } catch (Exception e) {
-            stopTunnelOnWorker();
-            finishStopOnMain(token, "Gagal buat config: " + safeMsg(e));
-            return;
-        }
-
-        String target = ip + ":" + port;
-        try {
-            TProxyNative.TProxyStartService(configFile.getAbsolutePath(), pfd.getFd());
-            tunnelActive = true;
-            if (!desiredRunning || token != startToken.get()) {
-                stopTunnelOnWorker();
+            tunFd = b.establish();
+            if (tunFd == null) {
+                stopInternal(STATE_ERROR, "Izin VPN ditolak atau interface gagal dibuat");
+                stopSelf();
                 return;
             }
-            publishState(STATE_ON, target, "Terhubung ke " + target);
-            updateNotification("Terhubung: " + target);
-            requestTileUpdate();
-        } catch (Throwable e) {
-            stopTunnelOnWorker();
-            finishStopOnMain(token, "Error engine: " + safeMsg(e));
+
+            File cfg = writeConfig(ip, port);
+            boolean ok = TProxyNative.TProxyStartService(cfg.getAbsolutePath(), tunFd.getFd());
+            if (!ok) {
+                stopInternal(STATE_ERROR, "Engine gagal dijalankan");
+                stopSelf();
+                return;
+            }
+            started = true;
+            promoteForeground("Terhubung • " + ip + ":" + port);
+            emit(STATE_CONNECTED, "Terhubung • " + ip + ":" + port);
+        } catch (Throwable t) {
+            String msg = "Error engine: " + t.getClass().getSimpleName()
+                    + (t.getMessage() != null ? ": " + t.getMessage() : "");
+            stopInternal(STATE_ERROR, msg);
+            stopSelf();
         }
     }
 
-    private void stopTunnelOnWorker() {
-        if (tunnelActive && TProxyNative.isLoaded()) {
+    private synchronized void stopInternal(int state, String message) {
+        if (started) {
             try {
-                TProxyNative.TProxyStopService();
+                if (TProxyNative.TProxyIsRunning()) {
+                    TProxyNative.TProxyStopService();
+                }
             } catch (Throwable ignored) {
             }
+            started = false;
         }
-        tunnelActive = false;
-        if (vpnPfd != null) {
+        if (tunFd != null) {
             try {
-                vpnPfd.close();
-            } catch (Exception ignored) {
+                tunFd.close();
+            } catch (IOException ignored) {
             }
-            vpnPfd = null;
+            tunFd = null;
         }
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        emit(state, message);
     }
 
-    private File writeConfig(String ip, int port) throws Exception {
-        String safeIp = ip.replace("'", "");
-        String yml = "tunnel:\n"
-                + "  name: tun0\n"
-                + "  mtu: 1500\n"
-                + "  ipv4: 10.0.0.2\n"
-                + "socks5:\n"
-                + "  port: " + port + "\n"
-                + "  address: '" + safeIp + "'\n"
-                + "  udp: 'udp'\n"
-                + "mapdns:\n"
-                + "  address: 198.18.0.2\n"
-                + "  port: 53\n"
-                + "  network: 198.18.0.0\n"
-                + "  netmask: 255.254.0.0\n"
-                + "  cache-size: 10000\n"
-                + "misc:\n"
-                + "  task-stack-size: 86016\n"
-                + "  tcp-read-write-timeout: 300000\n"
-                + "  udp-read-write-timeout: 60000\n"
-                + "  log-level: warn\n";
+    private File writeConfig(String ip, int port) throws IOException {
+        String yaml = "tunnel:
+"
+                + "  name: tun0
+"
+                + "  mtu: 1500
+"
+                + "  multi-queue: false
+"
+                + "  ipv4: 198.18.0.1
 
-        File file = new File(getCacheDir(), "tun2socks.yml");
-        try (FileOutputStream fos = new FileOutputStream(file, false)) {
-            fos.write(yml.getBytes(StandardCharsets.UTF_8));
+"
+                + "socks5:
+"
+                + "  port: " + port + "
+"
+                + "  address: '" + ip + "'
+"
+                + "  udp: 'udp'
+";
+        File f = new File(getCacheDir(), "hev.yml");
+        try (FileOutputStream out = new FileOutputStream(f, false)) {
+            out.write(yaml.getBytes(StandardCharsets.UTF_8));
         }
-        return file;
+        return f;
     }
 
-    private void stopVpn(boolean resetStatus, String message) {
-        desiredRunning = false;
-        final int token = startToken.incrementAndGet();
-        unregisterWifiWatcher();
-        publishState(STATE_OFF, "", resetStatus ? "Terputus" : message);
-        requestTileUpdate();
-
-        worker.execute(() -> {
-            stopTunnelOnWorker();
-            mainHandler.post(() -> {
-                if (!desiredRunning && token == startToken.get()) {
-                    try {
-                        stopForeground(STOP_FOREGROUND_REMOVE);
-                    } catch (Exception ignored) {
-                    }
-                    stopSelf();
-                }
-            });
-        });
-    }
-
-    private void finishStopOnMain(int token, String message) {
-        mainHandler.post(() -> {
-            if (token == startToken.get()) {
-                desiredRunning = false;
-                unregisterWifiWatcher();
-                publishState(STATE_OFF, "", message);
-                requestTileUpdate();
-                try {
-                    stopForeground(STOP_FOREGROUND_REMOVE);
-                } catch (Exception ignored) {
-                }
-                stopSelf();
-            }
-        });
-    }
-
-    private void registerWifiWatcher() {
-        if (callbackRegistered) return;
-        cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
-        if (cm == null) return;
-        NetworkRequest req = new NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .build();
-        try {
-            cm.registerNetworkCallback(req, wifiCallback);
-            callbackRegistered = true;
-        } catch (Exception ignored) {
+    private void promoteForeground(String text) {
+        Notification n = buildNotification(text);
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        } else {
+            startForeground(NOTIF_ID, n);
         }
-    }
-
-    private void unregisterWifiWatcher() {
-        if (!callbackRegistered || cm == null) return;
-        try {
-            cm.unregisterNetworkCallback(wifiCallback);
-        } catch (Exception ignored) {
-        }
-        callbackRegistered = false;
-    }
-
-    private void requestTileUpdate() {
-        try {
-            TileService.requestListeningState(this, new ComponentName(this, VpnTileService.class));
-        } catch (Exception ignored) {
-        }
-    }
-
-    private NotificationManager ensureChannel() {
-        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        if (nm != null) {
-            nm.createNotificationChannel(new NotificationChannel(
-                    CHANNEL_ID, "SocksVPN Status", NotificationManager.IMPORTANCE_LOW
-            ));
-        }
-        return nm;
     }
 
     private Notification buildNotification(String text) {
-        ensureChannel();
-        Intent openIntent = new Intent(this, MainActivity.class);
-        PendingIntent pi = PendingIntent.getActivity(
-                this, 0, openIntent,
-                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
-        );
-        return new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("SocksVPN")
+        Notification.Builder nb;
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            NotificationChannel ch = new NotificationChannel(
+                    CHANNEL_ID, "SocksVPN", NotificationManager.IMPORTANCE_LOW);
+            nm.createNotificationChannel(ch);
+            nb = new Notification.Builder(this, CHANNEL_ID);
+        } else {
+            nb = new Notification.Builder(this);
+        }
+
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+        PendingIntent openPi = PendingIntent.getActivity(
+                this, 0, new Intent(this, MainActivity.class), piFlags);
+        Intent stopIntent = new Intent(this, SocksVpnService.class).setAction(ACTION_STOP);
+        PendingIntent stopPi = PendingIntent.getService(this, 1, stopIntent, piFlags);
+
+        nb.setContentTitle("SocksVPN")
                 .setContentText(text)
-                .setSmallIcon(R.drawable.ic_tile_vpn)
-                .setContentIntent(pi)
+                .setSmallIcon(R.drawable.ic_vpn)
+                .setContentIntent(openPi)
                 .setOngoing(true)
-                .build();
+                .addAction(new Notification.Action.Builder(
+                        Icon.createWithResource(this, R.drawable.ic_power),
+                        "Stop", stopPi).build());
+
+        if (Build.VERSION.SDK_INT >= 31) {
+            nb.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
+        }
+        return nb.build();
     }
 
-    private void updateNotification(String text) {
-        NotificationManager nm = ensureChannel();
-        if (nm != null) {
-            nm.notify(NOTIF_ID, buildNotification(text));
-        }
-    }
-
-    private static int parsePort(String raw) {
-        if (raw == null) return 1080;
-        try {
-            int p = Integer.parseInt(raw.trim());
-            return (p >= 1 && p <= 65535) ? p : 1080;
-        } catch (NumberFormatException e) {
-            return 1080;
-        }
-    }
-
-    private static String safeMsg(Throwable e) {
-        if (e == null) return "Unknown error";
-        StringBuilder sb = new StringBuilder();
-        sb.append(e.getClass().getSimpleName());
-        String msg = e.getMessage();
-        if (msg != null && !msg.isEmpty()) {
-            sb.append(": ").append(msg);
-        }
-        Throwable cur = e;
-        Throwable cause = cur.getCause();
-        int depth = 0;
-        while (cause != null && cause != cur && depth < 2) {
-            sb.append(" (").append(cause.getClass().getSimpleName());
-            String cMsg = cause.getMessage();
-            if (cMsg != null && !cMsg.isEmpty()) {
-                sb.append(": ").append(cMsg);
-            }
-            sb.append(")");
-            cur = cause;
-            cause = cur.getCause();
-            depth++;
-        }
-        return sb.toString();
+    private void emit(int state, String msg) {
+        currentState = state;
+        currentMessage = msg;
+        Intent i = new Intent(ACTION_STATUS)
+                .setPackage(getPackageName())
+                .putExtra(EXTRA_STATE, state)
+                .putExtra(EXTRA_MSG, msg);
+        sendBroadcast(i);
     }
 
     @Override
     public void onRevoke() {
-        stopVpn(true, "Terputus");
-        super.onRevoke();
+        stopInternal(STATE_IDLE, "Izin VPN dicabut");
+        stopSelf();
     }
 
     @Override
     public void onDestroy() {
-        desiredRunning = false;
-        startToken.incrementAndGet();
-        unregisterWifiWatcher();
-        if (currentState != STATE_OFF) {
-            publishState(STATE_OFF, "", "Terputus");
-            requestTileUpdate();
+        if (started || tunFd != null) {
+            stopInternal(STATE_IDLE, "Nonaktif");
         }
-        worker.execute(this::stopTunnelOnWorker);
-        worker.shutdown();
+        executor.shutdownNow();
         super.onDestroy();
     }
 }
