@@ -23,6 +23,8 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.Switch;
 import android.widget.TextView;
+import android.content.pm.PackageManager;
+
 
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -93,7 +95,17 @@ public class MainActivity extends Activity {
 
         powerBtn.setOnClickListener(v -> onPowerClick());
         pingBtn.setOnClickListener(v -> onPingClick());
-    }
+
+        // Tambahkan import:
+
+// Di akhir onCreate(Bundle), sebelum penutup:
+if (Build.VERSION.SDK_INT >= 33
+        && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+        != PackageManager.PERMISSION_GRANTED) {
+    requestPermissions(
+            new String[]{"android.permission.POST_NOTIFICATIONS"}, 200);
+}
+    
 
     @Override
     protected void onResume() {

@@ -1,8 +1,17 @@
 package com.khotib.socksvpn;
 
 public class TProxyNative {
+    /** Error yang terjadi saat System.loadLibrary(), null jika sukses. */
+    public static final Throwable LOAD_ERROR;
+
     static {
-        System.loadLibrary("hev-socks5-tunnel");
+        Throwable err = null;
+        try {
+            System.loadLibrary("hev-socks5-tunnel");
+        } catch (Throwable t) {
+            err = t;
+        }
+        LOAD_ERROR = err;
     }
 
     public static native boolean TProxyStartService(String configPath, int fd);
