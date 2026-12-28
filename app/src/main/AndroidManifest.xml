@@ -39,7 +39,6 @@
                 android:value="SOCKS5 VPN tunnel" />
         </service>
 
-        <!-- PERBAIKAN: deklarasikan VpnTileService -->
         <service
             android:name=".VpnTileService"
             android:exported="true"

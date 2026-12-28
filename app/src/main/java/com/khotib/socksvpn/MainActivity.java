@@ -35,11 +35,11 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity {
-    private static final int REQ_VPN = 100;
+    private static final int REQ_VPN   = 100;
     private static final int REQ_NOTIF = 200;
     private static final String PREFS = "socksvpn_prefs";
     private static final String KEY_AUTO = "auto_gateway";
-    private static final String KEY_IP = "ip";
+    private static final String KEY_IP   = "ip";
     private static final String KEY_PORT = "port";
 
     private SharedPreferences prefs;
@@ -97,7 +97,6 @@ public class MainActivity extends Activity {
         powerBtn.setOnClickListener(v -> onPowerClick());
         pingBtn.setOnClickListener(v -> onPingClick());
 
-        // Minta izin notifikasi di Android 13+ agar notifikasi FGS tampil
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
                 != PackageManager.PERMISSION_GRANTED) {

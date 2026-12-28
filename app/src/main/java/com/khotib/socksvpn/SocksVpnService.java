@@ -36,10 +36,10 @@ public class SocksVpnService extends VpnService {
     public static final String ACTION_STOP   = "com.khotib.socksvpn.STOP";
     public static final String ACTION_STATUS = "com.khotib.socksvpn.STATUS";
 
-    public static final String EXTRA_IP   = "ip";
-    public static final String EXTRA_PORT = "port";
-    public static final String EXTRA_STATE = "state";
-    public static final String EXTRA_MSG   = "msg";
+    public static final String EXTRA_IP     = "ip";
+    public static final String EXTRA_PORT   = "port";
+    public static final String EXTRA_STATE  = "state";
+    public static final String EXTRA_MSG    = "msg";
     public static final String EXTRA_AUTO_GW = "auto_gw";
 
     // ---------- State constants ----------
@@ -57,7 +57,9 @@ public class SocksVpnService extends VpnService {
     private static final int NOTIF_ID = 1;
 
     // ---------- Keep-alive ----------
-    private static final long KEEP_ALIVE_INTERVAL_MS = 15_000L;
+    // 60 detik cukup untuk hotspot idle timeout 5-10 menit.
+    // Turunkan ke 30 detik jika masih diputus.
+    private static final long KEEP_ALIVE_INTERVAL_MS   = 60_000L;
     private static final long KEEP_ALIVE_FIRST_DELAY_MS = 5_000L;
     private static final byte[] KA_TARGET_IP = new byte[]{1, 1, 1, 1};
     private static final int KA_TARGET_PORT = 80;
@@ -110,6 +112,7 @@ public class SocksVpnService extends VpnService {
     private final AtomicBoolean kaRunning = new AtomicBoolean(false);
     private volatile String proxyIp;
     private volatile int proxyPort;
+    private PowerManager.WakeLock persistentWakeLock;
 
     // ============================================================
     // onStartCommand
@@ -149,7 +152,6 @@ public class SocksVpnService extends VpnService {
             stopInternal(STATE_CONNECTING, "Memulai ulang...");
         }
         try {
-            // Cek apakah library native berhasil dimuat
             if (TProxyNative.LOAD_ERROR != null) {
                 String msg = "Library native gagal dimuat: "
                         + TProxyNative.LOAD_ERROR;
@@ -163,7 +165,7 @@ public class SocksVpnService extends VpnService {
             b.setMtu(1500);
             b.addAddress("198.18.0.1", 30);
             b.addRoute("0.0.0.0", 0);
-            // DNS diarahkan ke mapdns di dalam TUN, BUKAN ke 8.8.8.8 langsung.
+            // DNS diarahkan ke mapdns di dalam TUN, BUKAN langsung ke 8.8.8.8.
             // Ini krusial agar resolusi domain (Google, dll) lewat proxy.
             b.addDnsServer("198.18.0.2");
 
@@ -263,11 +265,26 @@ public class SocksVpnService extends VpnService {
     }
 
     // ============================================================
-    // KEEP-ALIVE — cegah router/ISP memutus koneksi saat idle
+    // KEEP-ALIVE — cegah hotspot/ISP memutus koneksi saat idle
     // ============================================================
     private void startKeepAlive(String ip, int port) {
         this.proxyIp = ip;
         this.proxyPort = port;
+
+        // Wajib: pegang wakelock terus selama VPN aktif agar Handler
+        // tidak meleset saat HP masuk Doze (layar mati).
+        if (persistentWakeLock == null) {
+            PowerManager pm =
+                    (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                persistentWakeLock = pm.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK,
+                        "SocksVPN:Persistent");
+                persistentWakeLock.setReferenceCounted(false);
+                persistentWakeLock.acquire();
+            }
+        }
+
         if (kaRunning.getAndSet(true)) return;
 
         if (kaHandler == null) {
@@ -289,27 +306,19 @@ public class SocksVpnService extends VpnService {
         if (kaHandler != null) {
             kaHandler.removeCallbacksAndMessages(null);
         }
+        if (persistentWakeLock != null && persistentWakeLock.isHeld()) {
+            try {
+                persistentWakeLock.release();
+            } catch (Exception ignored) {
+            }
+        }
+        persistentWakeLock = null;
     }
 
     private void performKeepAlive() {
         final String ip = proxyIp;
         final int port = proxyPort;
         if (ip == null || port <= 0) return;
-
-        // Bangunkan CPU sebentar agar socket tidak di-throttle Doze
-        PowerManager pm =
-                (PowerManager) getSystemService(Context.POWER_SERVICE);
-        PowerManager.WakeLock wl = null;
-        if (pm != null) {
-            try {
-                wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
-                        "SocksVPN:KeepAlive");
-                wl.setReferenceCounted(false);
-                wl.acquire(8_000L);
-            } catch (Exception ignored) {
-                wl = null;
-            }
-        }
 
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(ip, port), 3_000);
@@ -356,13 +365,6 @@ public class SocksVpnService extends VpnService {
 
         } catch (Exception ignored) {
             // Gagal satu siklus → coba lagi pada siklus berikutnya
-        } finally {
-            if (wl != null && wl.isHeld()) {
-                try {
-                    wl.release();
-                } catch (Exception ignored) {
-                }
-            }
         }
     }
 

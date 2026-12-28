@@ -11,7 +11,6 @@ import android.service.quicksettings.TileService;
 public class VpnTileService extends TileService
         implements SocksVpnService.StateListener {
 
-    // PERBAIKAN: samakan dengan MainActivity
     private static final String PREFS = "socksvpn_prefs";
     private static final String KEY_AUTO = "auto_gateway";
     private static final String KEY_IP = "ip";
@@ -83,7 +82,7 @@ public class VpnTileService extends TileService
         Intent startIntent = new Intent(this, SocksVpnService.class);
         startIntent.setAction(SocksVpnService.ACTION_START);
         startIntent.putExtra(SocksVpnService.EXTRA_IP, ip);
-        startIntent.putExtra(SocksVpnService.EXTRA_PORT, port); // int!
+        startIntent.putExtra(SocksVpnService.EXTRA_PORT, port);
         if (Build.VERSION.SDK_INT >= 26) {
             startForegroundService(startIntent);
         } else {

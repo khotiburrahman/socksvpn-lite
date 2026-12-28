@@ -1,7 +1,7 @@
 package com.khotib.socksvpn;
 
 public class TProxyNative {
-    /** Error yang terjadi saat System.loadLibrary(), null jika sukses. */
+    /** Error saat System.loadLibrary(), null jika sukses. */
     public static final Throwable LOAD_ERROR;
 
     static {

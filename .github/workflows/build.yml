@@ -111,7 +111,6 @@ jobs:
           set -euo pipefail
           SO="app/src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so"
 
-          # Cari llvm-nm dari NDK dulu
           NM=""
           for c in "${{ steps.ndk.outputs.ndk_dir }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" \
                    llvm-nm nm; do
@@ -124,26 +123,21 @@ jobs:
           echo "=== Dynamic symbols (JNI_*) ==="
           printf '%s\n' "$SYMS" | grep -E 'JNI_' || echo "(none)"
 
-          # Engine ini WAJIB punya JNI_OnLoad (bukan Java_*)
           if printf '%s\n' "$SYMS" | grep -q 'JNI_OnLoad'; then
             echo "OK   : JNI_OnLoad ditemukan"
           else
             echo "FAIL : JNI_OnLoad tidak ada — .so mungkin di-strip"
             echo "       Coba tambahkan APP_STRIP_MODE := none di Application.mk untuk debug."
-            echo "--- Semua dynamic symbols (head 50) ---"
             printf '%s\n' "$SYMS" | head -n50 || true
             exit 1
           fi
 
-          # Cek bahwa PKGNAME/CLSNAME benar-benar ter-compile ke string
           echo "=== Cek string kelas di dalam .so ==="
           if command -v strings >/dev/null 2>&1; then
             if strings "$SO" | grep -q 'com/khotib/socksvpn/TProxyNative'; then
               echo "OK   : string 'com/khotib/socksvpn/TProxyNative' ada di .so"
             else
               echo "FAIL : string kelas tidak ditemukan."
-              echo "       Kemungkinan PKGNAME salah (pakai underscore?) atau tidak terdefinisi."
-              echo "--- Kandidat string yang relevan ---"
               strings "$SO" | grep -E 'TProxyNative|khotib|htproxy|TProxyStartService' || true
               exit 1
             fi
@@ -160,7 +154,6 @@ jobs:
           APK="app/build/outputs/apk/debug/app-debug.apk"
           if [ ! -f "$APK" ]; then
             echo "::error::APK tidak ditemukan: $APK"
-            echo "--- Isi app/build/outputs/apk ---"
             find app/build/outputs/apk -type f 2>/dev/null || true
             exit 1
           fi
@@ -169,8 +162,6 @@ jobs:
 
           if ! unzip -l "$APK" | grep -q 'lib/arm64-v8a/libhev-socks5-tunnel.so'; then
             echo "::error::lib/arm64-v8a/libhev-socks5-tunnel.so TIDAK ada di APK."
-            echo "Cek: app/build.gradle harus punya abiFilters 'arm64-v8a' dan"
-            echo "     jniLibs.srcDirs mengarah ke app/src/main/jniLibs."
             exit 1
           fi
           echo "APK OK: native lib terbundel."
