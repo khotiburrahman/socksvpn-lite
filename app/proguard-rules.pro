@@ -1,7 +1,4 @@
--keep class com.khotib.socksvpn.TProxyNative {
-    public static native <methods>;
-}
--keepclassmembers class com.khotib.socksvpn.TProxyNative {
+-keep public class com.khotib.socksvpn.TProxyNative {
     *;
 }
 -keep public class com.khotib.socksvpn.MainActivity

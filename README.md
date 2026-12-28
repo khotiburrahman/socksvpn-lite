@@ -19,3 +19,9 @@ Versi super ringan khusus **arm64-v8a** tanpa runtime Go/gVisor, tanpa Jetpack C
 - **Uninstall versi lama dulu** sebelum memasang versi ini (berbeda signature dan versi).
 - Izinkan notifikasi dan koneksi VPN saat pertama kali klik **Enable**.
 - Atur baterai aplikasi ke **Tidak dibatasi** agar XOS tidak mematikan service di background.
+
+## Pembaruan v2.1
+- `TProxyNative` menangkap error `System.loadLibrary()` ke field `LOAD_ERROR` sehingga pesan error asli tetap tampil walau tombol **Enable** ditekan berulang kali.
+- `safeMsg()` menampilkan nama class exception, pesan, dan rantai *cause* (maksimal 2 level); pill status membungkus hingga 4 baris dan berwarna merah saat error.
+- `jni/Application.mk` menghapus `APP_LDFLAGS` yang tidak diperlukan.
+- Workflow GitHub Actions otomatis memilih mode `PKGNAME`/`CLSNAME` (`make` variable vs `APP_CFLAGS`), mencetak `Android.mk` + baris JNI `hev-jni.c`, serta memverifikasi `libhev-socks5-tunnel.so` (`JNI_OnLoad`, package, class, dan method) tanpa jebakan `SIGPIPE`.

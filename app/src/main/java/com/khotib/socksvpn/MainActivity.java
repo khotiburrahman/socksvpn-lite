@@ -304,7 +304,11 @@ public class MainActivity extends Activity implements SocksVpnService.StateListe
             btnPower.setBackgroundResource(R.drawable.bg_power_off);
             tvPowerLabel.setText("ENABLE");
             statusDot.setBackgroundResource(R.drawable.bg_dot_off);
-            tvStatus.setTextColor(getColor(R.color.text_secondary));
+            if (message != null && (message.startsWith("Error") || message.startsWith("Gagal"))) {
+                tvStatus.setTextColor(getColor(R.color.accent_red));
+            } else {
+                tvStatus.setTextColor(getColor(R.color.text_secondary));
+            }
         }
     }
 

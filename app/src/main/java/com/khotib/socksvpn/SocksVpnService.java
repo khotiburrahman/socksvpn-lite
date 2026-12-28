@@ -179,6 +179,13 @@ public class SocksVpnService extends VpnService {
 
         if (!desiredRunning || token != startToken.get()) return;
 
+        try {
+            TProxyNative.ensureLoaded();
+        } catch (Throwable e) {
+            finishStopOnMain(token, "Error engine: " + safeMsg(e));
+            return;
+        }
+
         ParcelFileDescriptor pfd;
         try {
             Builder builder = new Builder()
@@ -232,13 +239,13 @@ public class SocksVpnService extends VpnService {
     }
 
     private void stopTunnelOnWorker() {
-        if (tunnelActive) {
+        if (tunnelActive && TProxyNative.isLoaded()) {
             try {
                 TProxyNative.TProxyStopService();
             } catch (Throwable ignored) {
             }
-            tunnelActive = false;
         }
+        tunnelActive = false;
         if (vpnPfd != null) {
             try {
                 vpnPfd.close();
@@ -388,8 +395,28 @@ public class SocksVpnService extends VpnService {
     }
 
     private static String safeMsg(Throwable e) {
-        String m = e.getMessage();
-        return (m != null && !m.isEmpty()) ? m : e.getClass().getSimpleName();
+        if (e == null) return "Unknown error";
+        StringBuilder sb = new StringBuilder();
+        sb.append(e.getClass().getSimpleName());
+        String msg = e.getMessage();
+        if (msg != null && !msg.isEmpty()) {
+            sb.append(": ").append(msg);
+        }
+        Throwable cur = e;
+        Throwable cause = cur.getCause();
+        int depth = 0;
+        while (cause != null && cause != cur && depth < 2) {
+            sb.append(" (").append(cause.getClass().getSimpleName());
+            String cMsg = cause.getMessage();
+            if (cMsg != null && !cMsg.isEmpty()) {
+                sb.append(": ").append(cMsg);
+            }
+            sb.append(")");
+            cur = cause;
+            cause = cur.getCause();
+            depth++;
+        }
+        return sb.toString();
     }
 
     @Override

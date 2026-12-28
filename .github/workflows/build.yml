@@ -25,19 +25,88 @@ jobs:
         env:
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/26.1.10909125
         run: |
+          set -euo pipefail
           mkdir -p jni app/src/main/jniLibs
+          rm -rf jni/hev-socks5-tunnel app/src/main/jniLibs/arm64-v8a
           git clone --recursive --depth=1 --shallow-submodules https://github.com/heiher/hev-socks5-tunnel.git jni/hev-socks5-tunnel
-          echo "=== Inspecting hev-socks5-tunnel JNI symbols ==="
-          grep -n "PKGNAME\|CLSNAME\|TProxyStartService\|TProxyStopService" jni/hev-socks5-tunnel/src/hev-jni.c || true
-          "$NDK_HOME/ndk-build" \
-            -C jni \
-            NDK_PROJECT_PATH=. \
-            APP_BUILD_SCRIPT=Android.mk \
-            NDK_APPLICATION_MK=Application.mk \
-            NDK_OUT=obj \
-            NDK_LIBS_OUT=../app/src/main/jniLibs \
-            -j$(nproc)
-          ls -lh app/src/main/jniLibs/arm64-v8a/
+
+          echo "=== Inspecting hev-socks5-tunnel/Android.mk ==="
+          cat jni/hev-socks5-tunnel/Android.mk || true
+          echo "=== Inspecting hev-socks5-tunnel/src/hev-jni.c ==="
+          grep -nE "PKGNAME|CLSNAME|JNI_OnLoad|JNINativeMethod|TProxy|FindClass|RegisterNatives" jni/hev-socks5-tunnel/src/hev-jni.c || true
+
+          NDK_ARGS=(
+            -C jni
+            NDK_PROJECT_PATH=.
+            APP_BUILD_SCRIPT=Android.mk
+            NDK_APPLICATION_MK=Application.mk
+            NDK_OUT=obj
+            NDK_LIBS_OUT=../app/src/main/jniLibs
+            -j"$(nproc)"
+          )
+
+          if grep -Eq '\$[({]PKGNAME[)}]' jni/hev-socks5-tunnel/Android.mk; then
+            echo "Mode: Android.mk menggunakan variabel PKGNAME/CLSNAME"
+            NDK_ARGS+=(
+              'APP_CFLAGS=-O3'
+              'PKGNAME=com/khotib/socksvpn'
+              'CLSNAME=TProxyNative'
+            )
+          else
+            echo "Mode: Passing PKGNAME/CLSNAME lewat APP_CFLAGS"
+            NDK_ARGS+=(
+              'APP_CFLAGS=-O3 -DPKGNAME=com/khotib/socksvpn -DCLSNAME=TProxyNative'
+            )
+          fi
+
+          "$NDK_HOME/ndk-build" "${NDK_ARGS[@]}"
+
+          echo "=== Built jniLibs ==="
+          ls -lhR app/src/main/jniLibs/
+
+          SO="app/src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so"
+          if [ ! -s "$SO" ]; then
+            echo "::error::$SO tidak ditemukan atau berukuran 0 byte!"
+            exit 1
+          fi
+
+          LLVM_BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          READELF_BIN="$(command -v "$LLVM_BIN/llvm-readelf" || command -v readelf)"
+          NM_BIN="$(command -v "$LLVM_BIN/llvm-nm" || command -v nm)"
+          STRINGS_BIN="$(command -v "$LLVM_BIN/llvm-strings" || command -v strings)"
+
+          "$READELF_BIN" -h -d "$SO" > /tmp/so_elf.txt
+          "$NM_BIN" -D --defined-only "$SO" > /tmp/so_syms.txt
+          "$STRINGS_BIN" "$SO" > /tmp/so_strings.txt
+
+          echo "=== ELF header & NEEDED libs ==="
+          grep -E "Machine:|NEEDED" /tmp/so_elf.txt || true
+
+          echo "=== Exported JNI symbols ==="
+          grep -E "JNI_OnLoad|Java_" /tmp/so_syms.txt || true
+
+          if ! grep -q "JNI_OnLoad" /tmp/so_syms.txt && ! grep -q "Java_com_khotib_socksvpn_TProxyNative" /tmp/so_syms.txt; then
+            echo "::error::Tidak ditemukan JNI_OnLoad maupun simbol Java_com_khotib_socksvpn_TProxyNative di $SO"
+            exit 1
+          fi
+
+          echo "=== Class/Method strings in $SO ==="
+          grep -E "com/khotib/socksvpn|TProxy|htproxy" /tmp/so_strings.txt || true
+
+          if ! grep -q "com/khotib/socksvpn" /tmp/so_strings.txt; then
+            echo "::error::Package com/khotib/socksvpn tidak ditemukan di $SO (PKGNAME kemungkinan di-override oleh Android.mk/hev-jni.c)"
+            exit 1
+          fi
+          if ! grep -q "TProxyNative" /tmp/so_strings.txt; then
+            echo "::error::Class TProxyNative tidak ditemukan di $SO (CLSNAME kemungkinan di-override oleh Android.mk/hev-jni.c)"
+            exit 1
+          fi
+          for fn in TProxyStartService TProxyStopService TProxyGetStats; do
+            if ! grep -q "$fn" /tmp/so_strings.txt; then
+              echo "::error::Method JNI $fn tidak ditemukan di $SO"
+              exit 1
+            fi
+          done
 
       - name: Setup Gradle Wrapper
         run: |
