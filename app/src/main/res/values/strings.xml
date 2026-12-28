@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SocksVPN</string>
+    <string name="tile_label">SocksVPN</string>
+    <string name="auto_gateway">Auto Gateway Wi-Fi</string>
+    <string name="label_ip">IP SOCKS5</string>
+    <string name="label_port">Port</string>
+    <string name="btn_ping">Uji Ping</string>
+    <string name="footer_info">hev-socks5-tunnel • arm64</string>
+</resources>
