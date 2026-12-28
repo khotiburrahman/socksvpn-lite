@@ -179,24 +179,30 @@ public class SocksVpnService extends VpnService {
     }
 
     private File writeConfig(String ip, int port) throws IOException {
-        // PERBAIKAN: gunakan escape \n yang benar (sebelumnya literal terpotong)
-        String yaml =
-                "tunnel:\n"
-              + "  name: tun0\n"
-              + "  mtu: 1500\n"
-              + "  multi-queue: false\n"
-              + "  ipv4: 198.18.0.1\n"
-              + "\n"
-              + "socks5:\n"
-              + "  port: " + port + "\n"
-              + "  address: '" + ip + "'\n"
-              + "  udp: 'udp'\n";
-        File f = new File(getCacheDir(), "hev.yml");
-        try (FileOutputStream out = new FileOutputStream(f, false)) {
-            out.write(yaml.getBytes(StandardCharsets.UTF_8));
-        }
-        return f;
+    String yaml =
+            "tunnel:\n"
+          + "  name: tun0\n"
+          + "  mtu: 1500\n"
+          + "  multi-queue: false\n"
+          + "  ipv4: 198.18.0.1\n"
+          + "\n"
+          + "socks5:\n"
+          + "  port: " + port + "\n"
+          + "  address: '" + ip + "'\n"
+          + "  udp: 'udp'\n"
+          + "\n"
+          + "mapdns:\n"
+          + "  address: 198.18.0.2\n"
+          + "  port: 53\n"
+          + "  network: 240.0.0.0\n"
+          + "  netmask: 240.0.0.0\n"
+          + "  cache-size: 10000\n";
+    File f = new File(getCacheDir(), "hev.yml");
+    try (FileOutputStream out = new FileOutputStream(f, false)) {
+        out.write(yaml.getBytes(StandardCharsets.UTF_8));
     }
+    return f;
+}
 
     private void promoteForeground(String text) {
         Notification n = buildNotification(text);
