@@ -6,6 +6,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.net.ConnectivityManager;
@@ -23,8 +24,6 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.Switch;
 import android.widget.TextView;
-import android.content.pm.PackageManager;
-
 
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -37,6 +36,7 @@ import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity {
     private static final int REQ_VPN = 100;
+    private static final int REQ_NOTIF = 200;
     private static final String PREFS = "socksvpn_prefs";
     private static final String KEY_AUTO = "auto_gateway";
     private static final String KEY_IP = "ip";
@@ -60,7 +60,8 @@ public class MainActivity extends Activity {
     private final BroadcastReceiver statusReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            int state = intent.getIntExtra(SocksVpnService.EXTRA_STATE, SocksVpnService.STATE_IDLE);
+            int state = intent.getIntExtra(
+                    SocksVpnService.EXTRA_STATE, SocksVpnService.STATE_IDLE);
             String msg = intent.getStringExtra(SocksVpnService.EXTRA_MSG);
             applyState(state, msg != null ? msg : "");
         }
@@ -96,16 +97,15 @@ public class MainActivity extends Activity {
         powerBtn.setOnClickListener(v -> onPowerClick());
         pingBtn.setOnClickListener(v -> onPingClick());
 
-        // Tambahkan import:
-
-// Di akhir onCreate(Bundle), sebelum penutup:
-if (Build.VERSION.SDK_INT >= 33
-        && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
-        != PackageManager.PERMISSION_GRANTED) {
-    requestPermissions(
-            new String[]{"android.permission.POST_NOTIFICATIONS"}, 200);
-}
-    
+        // Minta izin notifikasi di Android 13+ agar notifikasi FGS tampil
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(
+                    new String[]{"android.permission.POST_NOTIFICATIONS"},
+                    REQ_NOTIF);
+        }
+    }
 
     @Override
     protected void onResume() {
@@ -124,7 +124,10 @@ if (Build.VERSION.SDK_INT >= 33
 
     @Override
     protected void onPause() {
-        unregisterReceiver(statusReceiver);
+        try {
+            unregisterReceiver(statusReceiver);
+        } catch (IllegalArgumentException ignored) {
+        }
         super.onPause();
     }
 
@@ -136,7 +139,8 @@ if (Build.VERSION.SDK_INT >= 33
 
     private void onPowerClick() {
         int st = SocksVpnService.currentState;
-        if (st == SocksVpnService.STATE_CONNECTED || st == SocksVpnService.STATE_CONNECTING) {
+        if (st == SocksVpnService.STATE_CONNECTED
+                || st == SocksVpnService.STATE_CONNECTING) {
             startService(new Intent(this, SocksVpnService.class)
                     .setAction(SocksVpnService.ACTION_STOP));
             return;
@@ -144,7 +148,8 @@ if (Build.VERSION.SDK_INT >= 33
         String ip = readIp();
         int port = readPort();
         if (ip == null || port < 1) {
-            applyState(SocksVpnService.STATE_ERROR, "Alamat IP atau port SOCKS5 tidak valid");
+            applyState(SocksVpnService.STATE_ERROR,
+                    "Alamat IP atau port SOCKS5 tidak valid");
             return;
         }
         saveEndpoint(ip, port);
@@ -160,6 +165,7 @@ if (Build.VERSION.SDK_INT >= 33
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_VPN && resultCode == RESULT_OK && pendingIp != null) {
             startVpn(pendingIp, pendingPort);
         } else if (requestCode == REQ_VPN) {
@@ -183,7 +189,8 @@ if (Build.VERSION.SDK_INT >= 33
         String ip = readIp();
         int port = readPort();
         if (ip == null || port < 1) {
-            setStatus(Color.parseColor("#F87171"), Color.parseColor("#EF4444"),
+            setStatus(Color.parseColor("#F87171"),
+                    Color.parseColor("#EF4444"),
                     "Alamat IP atau port SOCKS5 tidak valid");
             return;
         }
@@ -248,15 +255,19 @@ if (Build.VERSION.SDK_INT >= 33
 
     private String detectWifiGateway() {
         try {
-            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            ConnectivityManager cm =
+                    (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
             if (cm != null) {
                 Network net = cm.getActiveNetwork();
                 if (net != null) {
                     NetworkCapabilities caps = cm.getNetworkCapabilities(net);
                     LinkProperties lp = cm.getLinkProperties(net);
-                    if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && lp != null) {
+                    if (caps != null
+                            && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                            && lp != null) {
                         for (RouteInfo r : lp.getRoutes()) {
-                            if (r.isDefaultRoute() && r.getGateway() instanceof Inet4Address) {
+                            if (r.isDefaultRoute()
+                                    && r.getGateway() instanceof Inet4Address) {
                                 return r.getGateway().getHostAddress();
                             }
                         }
@@ -266,8 +277,10 @@ if (Build.VERSION.SDK_INT >= 33
         } catch (Exception ignored) {
         }
         try {
-            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
-            if (wm != null && wm.getDhcpInfo() != null && wm.getDhcpInfo().gateway != 0) {
+            WifiManager wm = (WifiManager) getApplicationContext()
+                    .getSystemService(WIFI_SERVICE);
+            if (wm != null && wm.getDhcpInfo() != null
+                    && wm.getDhcpInfo().gateway != 0) {
                 int g = wm.getDhcpInfo().gateway;
                 byte[] addr = {
                         (byte) (g & 0xff),
@@ -337,7 +350,8 @@ if (Build.VERSION.SDK_INT >= 33
         }
 
         powerLabel.setText(label);
-        GradientDrawable ring = (GradientDrawable) powerBtn.getBackground().mutate();
+        GradientDrawable ring =
+                (GradientDrawable) powerBtn.getBackground().mutate();
         int strokePx = Math.round(4 * getResources().getDisplayMetrics().density);
         ring.setStroke(strokePx, ringColor);
         setStatus(textColor, dotColor, msg);
@@ -346,7 +360,8 @@ if (Build.VERSION.SDK_INT >= 33
     private void setStatus(int textColor, int dotColor, String msg) {
         statusText.setTextColor(textColor);
         statusText.setText(msg);
-        GradientDrawable dot = (GradientDrawable) statusDot.getBackground().mutate();
+        GradientDrawable dot =
+                (GradientDrawable) statusDot.getBackground().mutate();
         dot.setColor(dotColor);
     }
 }
