@@ -121,8 +121,7 @@ public class SocksVpnService extends VpnService {
             b.setMtu(1500);
             b.addAddress("198.18.0.1", 30);
             b.addRoute("0.0.0.0", 0);
-            b.addDnsServer("8.8.8.8");
-            b.addDnsServer("1.1.1.1");
+            b.addDnsServer("198.18.0.2");
             try {
                 b.addDisallowedApplication(getPackageName());
             } catch (PackageManager.NameNotFoundException ignored) {
