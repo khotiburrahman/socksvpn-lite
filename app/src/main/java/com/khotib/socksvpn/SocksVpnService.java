@@ -6,6 +6,7 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.graphics.drawable.Icon;
@@ -24,6 +25,8 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -55,6 +58,10 @@ public class SocksVpnService extends VpnService {
     // ---------- Notification ----------
     private static final String CHANNEL_ID = "socksvpn";
     private static final int NOTIF_ID = 1;
+
+    // ---------- Prefs ----------
+    private static final String PREFS = "socksvpn_prefs";
+    private static final String KEY_BYPASS_APPS = "bypass_apps";
 
     // ---------- Keep-alive ----------
     // 60 detik cukup untuk hotspot idle timeout 5-10 menit.
@@ -172,6 +179,15 @@ public class SocksVpnService extends VpnService {
             try {
                 b.addDisallowedApplication(getPackageName());
             } catch (PackageManager.NameNotFoundException ignored) {
+            }
+
+            SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+            Set<String> bypassApps = prefs.getStringSet(KEY_BYPASS_APPS, new HashSet<>());
+            for (String pkg : bypassApps) {
+                try {
+                    b.addDisallowedApplication(pkg);
+                } catch (PackageManager.NameNotFoundException ignored) {
+                }
             }
 
             tunFd = b.establish();

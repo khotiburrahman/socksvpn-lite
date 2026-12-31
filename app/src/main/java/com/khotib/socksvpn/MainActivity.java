@@ -1,11 +1,13 @@
 package com.khotib.socksvpn;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
@@ -31,6 +33,11 @@ import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -41,6 +48,7 @@ public class MainActivity extends Activity {
     private static final String KEY_AUTO = "auto_gateway";
     private static final String KEY_IP   = "ip";
     private static final String KEY_PORT = "port";
+    private static final String KEY_BYPASS_APPS = "bypass_apps";
 
     private SharedPreferences prefs;
     private View statusDot;
@@ -52,6 +60,7 @@ public class MainActivity extends Activity {
     private EditText ipInput;
     private EditText portInput;
     private Button pingBtn;
+    private Button bypassBtn;
 
     private final ExecutorService pingExec = Executors.newSingleThreadExecutor();
     private String pendingIp;
@@ -82,12 +91,14 @@ public class MainActivity extends Activity {
         ipInput = findViewById(R.id.ip_input);
         portInput = findViewById(R.id.port_input);
         pingBtn = findViewById(R.id.ping_btn);
+        bypassBtn = findViewById(R.id.btn_bypass_apps);
 
         boolean auto = prefs.getBoolean(KEY_AUTO, true);
         ipInput.setText(prefs.getString(KEY_IP, "192.168.1.1"));
         portInput.setText(prefs.getString(KEY_PORT, "1080"));
         autoSwitch.setChecked(auto);
         updateAutoUi(auto);
+        updateBypassButtonText();
 
         autoSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
             prefs.edit().putBoolean(KEY_AUTO, isChecked).apply();
@@ -96,6 +107,7 @@ public class MainActivity extends Activity {
 
         powerBtn.setOnClickListener(v -> onPowerClick());
         pingBtn.setOnClickListener(v -> onPingClick());
+        bypassBtn.setOnClickListener(v -> showBypassDialog());
 
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
@@ -134,6 +146,59 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         pingExec.shutdownNow();
         super.onDestroy();
+    }
+
+    private void updateBypassButtonText() {
+        Set<String> selected = prefs.getStringSet(KEY_BYPASS_APPS, new HashSet<>());
+        bypassBtn.setText("Bypass Aplikasi (" + selected.size() + ")");
+    }
+
+    private void showBypassDialog() {
+        PackageManager pm = getPackageManager();
+        String selfPkg = getPackageName();
+
+        List<ApplicationInfo> allApps = pm.getInstalledApplications(PackageManager.GET_META_DATA);
+        List<ApplicationInfo> userApps = new ArrayList<>();
+        for (ApplicationInfo info : allApps) {
+            if (pm.getLaunchIntentForPackage(info.packageName) != null
+                    && !info.packageName.equals(selfPkg)) {
+                userApps.add(info);
+            }
+        }
+
+        Collections.sort(userApps, (a, b) ->
+                pm.getApplicationLabel(a).toString()
+                        .compareToIgnoreCase(pm.getApplicationLabel(b).toString()));
+
+        Set<String> savedSet = new HashSet<>(
+                prefs.getStringSet(KEY_BYPASS_APPS, new HashSet<>()));
+
+        String[] names = new String[userApps.size()];
+        String[] pkgs = new String[userApps.size()];
+        boolean[] checked = new boolean[userApps.size()];
+
+        for (int i = 0; i < userApps.size(); i++) {
+            ApplicationInfo info = userApps.get(i);
+            names[i] = pm.getApplicationLabel(info).toString();
+            pkgs[i] = info.packageName;
+            checked[i] = savedSet.contains(info.packageName);
+        }
+
+        new AlertDialog.Builder(this)
+                .setTitle("Pilih Aplikasi Bypass")
+                .setMultiChoiceItems(names, checked, (dialog, which, isChecked) -> {
+                    if (isChecked) {
+                        savedSet.add(pkgs[which]);
+                    } else {
+                        savedSet.remove(pkgs[which]);
+                    }
+                })
+                .setPositiveButton("Simpan", (dialog, which) -> {
+                    prefs.edit().putStringSet(KEY_BYPASS_APPS, savedSet).apply();
+                    updateBypassButtonText();
+                })
+                .setNegativeButton("Batal", null)
+                .show();
     }
 
     private void onPowerClick() {
